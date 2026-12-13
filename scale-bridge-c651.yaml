@@ -1,0 +1,201 @@
+# scale-bridge-c651.yaml: Etekcity EFS-C651-family scale -> ESP32 -> VPS
+#
+# This scale encrypts its readings. On every connection the ESP32:
+#   1. subscribes to FFF1 notifications
+#   2. writes a key exchange to FFF2 (small Diffie-Hellman)
+#   3. derives the AES session key from the scale's reply, sends key verify
+#   4. decrypts the final result (weight + impedance) and POSTs it
+# Protocol code lives in efsc651.h (same folder), ported from the
+# etekcity_esf551_ble Python library and tested against it.
+#
+# secrets.yaml (same folder): wifi_ssid, wifi_password, ota_password,
+#   ingest_auth: "Bearer <token>"
+
+substitutions:
+  scale_mac: "XX:XX:XX:XX:XX:XX"   # your scale (see README)
+  ingest_url: "https://your-server.example/ingest/scale"
+
+esphome:
+  name: scale-bridge
+  includes:
+    - efsc651.h
+  on_boot:
+    - lambda: |-
+        if (!efs::set_mac("${scale_mac}")) ESP_LOGE("efs", "bad scale_mac");
+
+esp32:
+  board: esp32dev
+  framework:
+    type: esp-idf
+
+logger:
+  level: DEBUG
+
+wifi:
+  ssid: !secret wifi_ssid
+  password: !secret wifi_password
+
+api:
+  reboot_timeout: 0s     # no Home Assistant; api is only here for WiFi logs
+
+ota:
+  - platform: esphome
+    password: !secret ota_password
+
+# The key exchange carries the current time, like the VeSync app sends.
+time:
+  - platform: sntp
+    id: sntp_time
+    timezone: America/New_York   # your timezone
+
+http_request:
+  verify_ssl: true
+  timeout: 10s
+
+globals:
+  - id: tx_queue
+    type: std::vector<std::vector<uint8_t>>
+  - id: last_post_ms
+    type: uint32_t
+    initial_value: '0'
+  - id: last_plain_hex
+    type: std::string
+  - id: post_source           # "result" (final frame, has impedance) or "live" (settled weight only)
+    type: std::string
+  - id: pending_kg            # settled weight waiting to see if a result frame follows
+    type: float
+    initial_value: '0'
+
+esp32_ble_tracker:
+  scan_parameters:
+    interval: 160ms      # scan half the time so a waking scale is spotted fast
+    window: 80ms
+    active: true
+
+ble_client:
+  - mac_address: ${scale_mac}
+    id: scale
+    auto_connect: true
+    on_connect:
+      then:
+        # Give ESPHome a moment to finish enabling FFF1 notifications.
+        - delay: 400ms
+        - lambda: |-
+            time_t now = ::time(nullptr);
+            id(tx_queue).push_back(efs::start_session((uint32_t) now, efs::tz_byte(now)));
+            ESP_LOGI("efs", "key exchange -> %s", efs::hex(id(tx_queue).back()).c_str());
+        - script.execute: send_tx
+    on_disconnect:
+      then:
+        - lambda: |-
+            id(tx_queue).clear();
+            float kg = efs::take_pending();
+            if (kg > 0) {
+              id(pending_kg) = kg;
+              id(fallback_post).execute();
+            }
+
+script:
+  # No result frame within 8 s of stepping off: post the settled live weight instead.
+  - id: fallback_post
+    mode: restart
+    then:
+      - delay: 8s
+      - lambda: |-
+          float kg = id(pending_kg);
+          id(pending_kg) = 0;
+          if (kg <= 0) return;
+          if (id(last_post_ms) != 0 && millis() - id(last_post_ms) < 60000) return;
+          id(last_post_ms) = millis();
+          ESP_LOGI("efs", "posting settled weight %.2f kg (%.1f lb), no result frame", kg, kg * 2.20462f);
+          id(post_source) = "live";
+          id(last_plain_hex) = "";
+          id(impedance_ohm).publish_state(NAN);
+          id(weight_kg).publish_state(kg);
+  - id: send_tx
+    mode: queued
+    max_runs: 5
+    then:
+      - if:
+          condition:
+            lambda: return !id(tx_queue).empty();
+          then:
+            - ble_client.ble_write:
+                id: scale
+                service_uuid: "fff0"
+                characteristic_uuid: "fff2"
+                value: !lambda |-
+                  std::vector<uint8_t> f = id(tx_queue).front();
+                  id(tx_queue).erase(id(tx_queue).begin());
+                  return f;
+
+sensor:
+  - platform: ble_client
+    type: characteristic
+    ble_client_id: scale
+    id: scale_frames
+    internal: true
+    service_uuid: "fff0"
+    characteristic_uuid: "fff1"
+    notify: true
+    update_interval: never
+    lambda: |-
+      ESP_LOGD("efs", "rx[%u]: %s", (unsigned) x.size(), efs::hex(x.data(), x.size()).c_str());
+      efs::Output o;
+      efs::on_notify(x.data(), x.size(), o);
+      for (const auto &l : o.log) ESP_LOGI("efs", "%s", l.c_str());
+      for (const auto &f : o.to_send) {
+        ESP_LOGI("efs", "key verify -> %s", efs::hex(f).c_str());
+        id(tx_queue).push_back(f);
+        id(send_tx).execute();
+      }
+      if (o.stepped_off_kg > 0) {
+        id(pending_kg) = o.stepped_off_kg;
+        id(fallback_post).execute();
+      }
+      if (o.have_result) {
+        id(pending_kg) = 0;  // the real result wins over the fallback
+        ESP_LOGI("efs", "RESULT %.2f kg (%.1f lb), impedance %d ohm", o.kg, o.kg * 2.20462f, o.ohms);
+        // The scale may resend its final frame; post at most once a minute.
+        if (id(last_post_ms) == 0 || millis() - id(last_post_ms) > 60000) {
+          id(last_post_ms) = millis();
+          id(last_plain_hex) = efs::hex(o.plaintext);
+          id(post_source) = "result";
+          id(impedance_ohm).publish_state(o.ohms > 0 ? (float) o.ohms : NAN);
+          id(weight_kg).publish_state(o.kg);  // last: this one triggers the POST
+        }
+      }
+      return NAN;
+
+  - platform: template
+    id: impedance_ohm
+    name: "Impedance"
+    unit_of_measurement: "Ω"
+    accuracy_decimals: 0
+    update_interval: never
+
+  - platform: template
+    id: weight_kg
+    name: "Weight"
+    unit_of_measurement: "kg"
+    accuracy_decimals: 2
+    update_interval: never
+    on_value:
+      then:
+        - http_request.post:
+            url: ${ingest_url}
+            request_headers:
+              Content-Type: application/json
+              Authorization: !secret ingest_auth
+            json: |-
+              root["device"] = "efs-c651";
+              root["weight_kg"] = id(weight_kg).state;
+              root["weight_lb"] = roundf(id(weight_kg).state * 2.20462f * 10) / 10;
+              root["source"] = id(post_source);
+              if (!std::isnan(id(impedance_ohm).state)) root["impedance_ohm"] = id(impedance_ohm).state;
+              root["plaintext_hex"] = id(last_plain_hex);
+            on_response:
+              then:
+                - logger.log:
+                    format: "POST -> %d"
+                    args: [ 'response->status_code' ]
